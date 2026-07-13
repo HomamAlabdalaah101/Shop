@@ -1,7 +1,8 @@
-const router = require('express').Router();
-const Order  = require('../models/Order');
-const User   = require('../models/User');
-const auth   = require('../middleware/auth');
+const router  = require('express').Router();
+const Order   = require('../models/Order');
+const User    = require('../models/User');
+const Product = require('../models/Product');
+const auth    = require('../middleware/auth');
 
 // POST /api/orders — Bestellung aus Warenkorb erstellen
 router.post('/', auth, async (req, res) => {
@@ -21,15 +22,35 @@ router.post('/', auth, async (req, res) => {
 
     const total = items.reduce((sum, i) => sum + i.price * i.quantity, 0);
 
+    // Bestand atomar reservieren, bevor die Order angelegt wird
+    // (findOneAndUpdate mit stock-Bedingung verhindert negativen Bestand bei parallelen Bestellungen)
+    const reserved = [];
+    for (const item of items) {
+      const product = await Product.findOneAndUpdate(
+        { _id: item.product, stock: { $gte: item.quantity } },
+        { $inc: { stock: -item.quantity } }
+      );
+      if (!product) {
+        for (const r of reserved) {
+          await Product.findByIdAndUpdate(r.product, { $inc: { stock: r.quantity } });
+        }
+        return res.status(400).json({ msg: 'Nicht genügend Bestand für ein Produkt im Warenkorb' });
+      }
+      reserved.push(item);
+    }
+
     // Order erstellen
     const order = await Order.create({ user: user._id, items, total });
 
-    // Warenkorb leeren — bei Fehler Order rückgängig machen (Kompensation)
+    // Warenkorb leeren — bei Fehler Order und reservierten Bestand rückgängig machen (Kompensation)
     try {
       user.cart = [];
       await user.save();
     } catch (cartErr) {
       await Order.findByIdAndDelete(order._id);
+      for (const r of reserved) {
+        await Product.findByIdAndUpdate(r.product, { $inc: { stock: r.quantity } });
+      }
       return res.status(500).json({ msg: 'Bestellung konnte nicht abgeschlossen werden' });
     }
 
